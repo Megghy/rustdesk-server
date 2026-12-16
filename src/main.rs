@@ -20,7 +20,9 @@ fn main() -> ResultType<()> {
         -s, --serial=[NUMBER(default=0)] '[DEPRECATED] Sets configure update serial number'
         -R, --rendezvous-servers=[HOSTS] '[DEPRECATED] Sets rendezvous servers, separated by comma'
         -u, --software-url=[URL] '[DEPRECATED] Sets download url of RustDesk software of newest version'
-        -r, --relay-servers=[HOST] 'Sets the default relay servers, separated by comma'
+        -r, --relay-servers=[HOST] 'Sets the default relay servers, separated by comma (optional @tier=1;lat=..;lon=..)'
+        , --geoip-db=[FILE] 'Path to MaxMind GeoLite2-City.mmdb for geo-proximity relay routing'
+        , --geoip-override=[LIST] 'Override relay/peer coordinates, e.g. 1.2.3.4=32.06,118.79;5.6.7.8=30.59,114.30'
         -M, --rmem=[NUMBER(default={RMEM})] 'Sets UDP recv buffer size, set system rmem_max first, e.g., sudo sysctl -w net.core.rmem_max=52428800. vi /etc/sysctl.conf, net.core.rmem_max=52428800, sudo sysctl –p'
         , --mask=[MASK] '[DEPRECATED] Determine if the connection comes from LAN, e.g. 192.168.0.0/16'
         -k, --key=[KEY] 'Only allow the client with the same key'",

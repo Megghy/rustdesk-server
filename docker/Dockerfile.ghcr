@@ -1,0 +1,12 @@
+FROM alpine:3.21
+
+RUN apk add --no-cache ca-certificates
+
+COPY hbbs /usr/bin/hbbs
+COPY hbbr /usr/bin/hbbr
+COPY rustdesk-utils /usr/bin/rustdesk-utils
+
+WORKDIR /root
+ENV HOME=/root
+
+EXPOSE 21115 21116 21116/udp 21117 21118 21119

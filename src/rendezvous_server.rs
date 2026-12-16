@@ -1,11 +1,11 @@
 use crate::common::*;
 use crate::peer::*;
+use crate::relay_router::RelayRouter;
 use hbb_common::{
     allow_err, bail,
     bytes::{Bytes, BytesMut},
     bytes_codec::BytesCodec,
     config,
-    futures::future::join_all,
     futures_util::{
         sink::SinkExt,
         stream::{SplitSink, StreamExt},
@@ -35,7 +35,7 @@ use sodiumoxide::crypto::sign;
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
     sync::Arc,
     time::Instant,
 };
@@ -43,8 +43,6 @@ use std::{
 #[derive(Clone, Debug)]
 enum Data {
     Msg(Box<RendezvousMessage>, SocketAddr),
-    RelayServers0(String),
-    RelayServers(RelayServers),
 }
 
 const REG_TIMEOUT: i64 = 30_000;
@@ -56,9 +54,6 @@ enum Sink {
 }
 type Sender = mpsc::UnboundedSender<Data>;
 type Receiver = mpsc::UnboundedReceiver<Data>;
-static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
-type RelayServers = Vec<String>;
-const CHECK_RELAY_TIMEOUT: u64 = 3_000;
 static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
 const MAX_RELAY_UUID_LEN: usize = 128;
 
@@ -154,8 +149,7 @@ pub struct RendezvousServer {
     tcp_punch: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
     pm: PeerMap,
     tx: Sender,
-    relay_servers: Arc<RelayServers>,
-    relay_servers0: Arc<RelayServers>,
+    relay_router: RelayRouter,
     rendezvous_servers: Arc<Vec<String>>,
     inner: Arc<Inner>,
 }
@@ -205,12 +199,12 @@ impl RendezvousServer {
                     .unwrap_or_default(),
             )
         };
+        let relay_router = RelayRouter::from_env(&get_arg("relay-servers"));
         let mut rs = Self {
             tcp_punch: Arc::new(Mutex::new(HashMap::new())),
             pm,
             tx: tx.clone(),
-            relay_servers: Default::default(),
-            relay_servers0: Default::default(),
+            relay_router,
             rendezvous_servers: Arc::new(rendezvous_servers),
             inner: Arc::new(Inner {
                 serial,
@@ -224,7 +218,7 @@ impl RendezvousServer {
         log::info!("mask: {:?}", rs.inner.mask);
         log::info!("local-ip: {:?}", rs.inner.local_ip);
         std::env::set_var("PORT_FOR_API", port.to_string());
-        rs.parse_relay_servers(&get_arg("relay-servers"));
+        rs.relay_router.spawn_health_checker();
         let mut listener = create_tcp_listener(bind_addr, port).await?;
         let mut listener2 = create_tcp_listener(bind_addr, nat_port).await?;
         let mut listener3 = create_tcp_listener(bind_addr, ws_port).await?;
@@ -325,23 +319,11 @@ impl RendezvousServer {
         socket: &mut FramedSocket,
         key: &str,
     ) -> LoopFailure {
-        let mut timer_check_relay = interval(Duration::from_millis(CHECK_RELAY_TIMEOUT));
         loop {
             tokio::select! {
-                _ = timer_check_relay.tick() => {
-                    if self.relay_servers0.len() > 1 {
-                        let rs = self.relay_servers0.clone();
-                        let tx = self.tx.clone();
-                        tokio::spawn(async move {
-                            check_relay_servers(rs, tx).await;
-                        });
-                    }
-                }
                 Some(data) = rx.recv() => {
                     match data {
                         Data::Msg(msg, addr) => { allow_err!(socket.send(msg.as_ref(), addr).await); }
-                        Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
-                        Data::RelayServers(rs) => { self.relay_servers = Arc::new(rs); }
                     }
                 }
                 res = socket.next() => {
@@ -1015,20 +997,8 @@ impl RendezvousServer {
         true
     }
 
-    fn parse_relay_servers(&mut self, relay_servers: &str) {
-        let rs = get_servers(relay_servers, "relay-servers");
-        self.relay_servers0 = Arc::new(rs);
-        self.relay_servers = self.relay_servers0.clone();
-    }
-
-    fn get_relay_server(&self, _pa: IpAddr, _pb: IpAddr) -> String {
-        if self.relay_servers.is_empty() {
-            return "".to_owned();
-        } else if self.relay_servers.len() == 1 {
-            return self.relay_servers[0].clone();
-        }
-        let i = ROTATION_RELAY_SERVER.fetch_add(1, Ordering::SeqCst) % self.relay_servers.len();
-        self.relay_servers[i].clone()
+    fn get_relay_server(&self, pa: IpAddr, pb: IpAddr) -> String {
+        self.relay_router.select_relay(pa, pb)
     }
 
     async fn check_cmd(&self, cmd: &str) -> String {
@@ -1039,24 +1009,35 @@ impl RendezvousServer {
         match fds.next() {
             Some("h") => {
                 res = format!(
-                    "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
-                    "relay-servers(rs) <separated by ,>",
+                    "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                    "relay-servers(rs) [<separated by ,>|status]",
+                    "relay-status(rst)",
                     "reload-geo(rg)",
                     "ip-blocker(ib) [<ip>|<number>] [-]",
                     "ip-changes(ic) [<id>|<number>] [-]",
                     "punch-requests(pr) [<number>] [-]",
                     "always-use-relay(aur)",
-                    "test-geo(tg) <ip1> <ip2>"
+                    "test-geo(tg) <ip1> [ip2]"
                 )
             }
             Some("relay-servers" | "rs") => {
                 if let Some(rs) = fds.next() {
-                    self.tx.send(Data::RelayServers0(rs.to_owned())).ok();
+                    if rs == "status" {
+                        res = self.relay_router.status_report();
+                    } else {
+                        self.relay_router.update_relays(rs);
+                    }
                 } else {
-                    for ip in self.relay_servers.iter() {
+                    for ip in self.relay_router.healthy_addrs() {
                         let _ = writeln!(res, "{ip}");
                     }
                 }
+            }
+            Some("relay-status" | "rst") => {
+                res = self.relay_router.status_report();
+            }
+            Some("reload-geo" | "rg") => {
+                res = self.relay_router.reload_geo().await;
             }
             Some("ip-blocker" | "ib") => {
                 let mut lock = IP_BLOCKER.lock().await;
@@ -1169,7 +1150,6 @@ impl RendezvousServer {
                     } else {
                         ALWAYS_USE_RELAY.store(false, Ordering::SeqCst);
                     }
-                    self.tx.send(Data::RelayServers0(rs.to_owned())).ok();
                 } else {
                     let _ = writeln!(
                         res,
@@ -1181,13 +1161,12 @@ impl RendezvousServer {
             Some("test-geo" | "tg") => {
                 if let Some(rs) = fds.next() {
                     if let Ok(a) = rs.parse::<IpAddr>() {
-                        if let Some(rs) = fds.next() {
-                            if let Ok(b) = rs.parse::<IpAddr>() {
-                                res = format!("{:?}", self.get_relay_server(a, b));
-                            }
-                        } else {
-                            res = format!("{:?}", self.get_relay_server(a, a));
-                        }
+                        let b = fds
+                            .next()
+                            .and_then(|s| s.parse::<IpAddr>().ok())
+                            .unwrap_or(a);
+                        let decision = self.relay_router.select_relay_with_reason(a, b);
+                        res = format!("{} ({})\n", decision.relay, decision.reason);
                     }
                 }
             }
@@ -1392,33 +1371,6 @@ impl RendezvousServer {
             }
         }
         false
-    }
-}
-
-async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
-    let mut futs = Vec::new();
-    let rs = Arc::new(Mutex::new(Vec::new()));
-    for x in rs0.iter() {
-        let mut host = x.to_owned();
-        if !host.contains(':') {
-            host = format!("{}:{}", host, config::RELAY_PORT);
-        }
-        let rs = rs.clone();
-        let x = x.clone();
-        futs.push(tokio::spawn(async move {
-            if FramedStream::new(&host, None, CHECK_RELAY_TIMEOUT)
-                .await
-                .is_ok()
-            {
-                rs.lock().await.push(x);
-            }
-        }));
-    }
-    join_all(futs).await;
-    log::debug!("check_relay_servers");
-    let rs = std::mem::take(&mut *rs.lock().await);
-    if !rs.is_empty() {
-        tx.send(Data::RelayServers(rs)).ok();
     }
 }
 
