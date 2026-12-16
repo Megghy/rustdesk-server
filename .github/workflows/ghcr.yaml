@@ -90,7 +90,9 @@ jobs:
           key: windows-amd64-v2
 
       - name: Build release binaries
-        run: cargo build --release --locked --config 'target.x86_64-pc-windows-msvc.rustflags=[]'
+        run: |
+          Remove-Item .cargo/config.toml -Force -ErrorAction SilentlyContinue
+          cargo build --release --locked
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
