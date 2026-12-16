@@ -40,7 +40,7 @@ jobs:
       - name: Install musl toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools pkg-config
+          sudo apt-get install -y musl-tools pkg-config make perl
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -92,6 +92,8 @@ jobs:
           key: windows-amd64
 
       - name: Build release binaries
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-Ctarget-feature=-crt-static"
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
 
       - name: Upload Windows artifacts
