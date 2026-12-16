@@ -90,6 +90,8 @@ jobs:
           key: windows-amd64-v2
 
       - name: Build release binaries
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
         run: |
           Remove-Item .cargo/config.toml -Force -ErrorAction SilentlyContinue
           cargo build --release --locked
