@@ -74,7 +74,7 @@ jobs:
 
   build-windows:
     name: Build Windows (x86_64)
-    runs-on: windows-2022
+    runs-on: windows-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -83,27 +83,23 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: windows-amd64
+          key: windows-amd64-v2
 
       - name: Build release binaries
-        env:
-          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-Ctarget-feature=-crt-static"
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+        run: cargo build --release --locked --config 'target.x86_64-pc-windows-msvc.rustflags=[]'
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: binaries-windows-amd64
           path: |
-            target/x86_64-pc-windows-msvc/release/hbbs.exe
-            target/x86_64-pc-windows-msvc/release/hbbr.exe
-            target/x86_64-pc-windows-msvc/release/rustdesk-utils.exe
+            target/release/hbbs.exe
+            target/release/hbbr.exe
+            target/release/rustdesk-utils.exe
           if-no-files-found: error
 
   docker-push:
